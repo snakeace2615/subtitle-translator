@@ -10,7 +10,11 @@ Chat Completions 接口，显式关闭
 
 ## 运行条件
 
-翻译端不会调用 Whisper，也不会自行创建提取任务。运行批处理前需要满足：
+提取端用 Silero VAD 两次检查均未检测到人声时，会写入 `status=no_speech` 和 `output=null`。
+扫描和指定视频翻译都将此状态计入 `skipped`，不会读取可能残留的原文字幕、请求翻译或改写 SRT。
+正常任务仍只接受状态为 `complete` 的 `subtitle-document/v1`。升级时先更新翻译端，再启用提取端预检测。
+
+翻译端不会调用 Qwen3-ASR，也不会自行创建提取任务。运行批处理前需要满足：
 
 - 提取端已经在 `/home/simon/subtitle-output/jobs/` 中生成状态为 `complete` 的
   `extract.state.json` 和有效的 `source.subtitle.json`。
@@ -143,7 +147,7 @@ zh-CN.subtitle.json
 /home/simon/modeling-video/Tanks/Painting Panther.srt
 ```
 
-相同原文和翻译配置再次运行时会跳过；若内部翻译 JSON 有效、满足当前术语要求而 SRT 发布失败，下次只重试
+相同原文和翻译配置再次运行时会跳过；若内部翻译 JSON 有效、满足当前术语要求（或问题已记录）而 SRT 发布失败，下次只重试
 发布，不再次调用 LLM。程序不会覆盖来源不明或被用户修改过的 SRT。
 
 批处理默认读取纳入版本控制的 `config/glossary.json`。正式格式是版本化 UTF-8 JSON：
@@ -194,7 +198,8 @@ subtitle-translator glossary import terms.json
 `glossary set` 更新现有术语时保留别名、允许译文、词义说明和未显式指定的等级。
 
 若响应按原顺序漏掉部分 ID、译文为空、缺少 `text`，或未满足必需术语要求，只修复失败片段。
-术语修复会附带原译文和缺少的术语原因；修复仍不合格则拒绝发布。新增、重复或重排 ID 不会自动修复。
+术语修复会附带原译文和缺少的术语原因；自动修复一次后仍不满足术语要求时，保留修复后的译文，
+记录警告并继续后续翻译和字幕发布。新增、重复、重排 ID 或修复后仍缺段、空译文等结构问题仍会失败。
 术语验收只检查允许译文是否出现，不能保证整句语义、数字或否定关系正确。
 
 翻译复用采用两个指纹：
@@ -212,8 +217,22 @@ subtitle-translator glossary import terms.json
 每个成功批次都会原子保存到 `translate.<locale>.progress.json`。恢复时先复验并按需修复已保存片段，
 再继续未完成批次。修复完成一个批次后保存进度，即使后续修复中断也可继续复用。
 进度中的验收指纹记录保存时的规则，不替代恢复时逐片段检查。原文或翻译依据变化时不复用旧进度。
-完整翻译 JSON 安全写入后删除进度文件。仅导出重试也必须先通过当前术语验收。
-修复失败保留旧 JSON/SRT，状态记为 failed；用户修改过的 SRT 仍按已有保护规则拒绝覆盖。
+完整翻译 JSON 安全写入后删除进度文件。仅导出重试也必须先通过当前术语验收，或已有匹配当前规则的复核问题记录。
+接口、结构或文件写入失败仍保留旧 JSON/SRT，状态记为 failed；用户修改过的 SRT 仍按已有保护规则拒绝覆盖。
+仅术语不一致且已记录复核问题的结果可以完成和发布。
+
+未解决的术语问题集中保存在 `SUBTITLE_TRANSLATOR_DATA_DIR/translation-review.json`
+（默认 `/home/simon/subtitle-output/translation-review.json`）。CLI 和 API 使用同一记录机制，
+首次出现未解决问题时创建文件。每条记录包含视频路径、片段 ID、起止秒数、原文、初译、修复后译文、
+缺少的术语及允许译法、模型、源文和术语规则指纹、记录时间。
+可在 `suggested_translation` 中填写建议译文，在 `notes` 中填写备注，并用 `status` 标记
+`pending` 或 `resolved`；这些人工字段会在后续追加时保留，**填写记录不会自动改写字幕**。
+
+同一源文、术语规则、模型、片段和最终译文的问题只记录一次。中断续传、已完成任务扫描、仅导出重试
+均复用已记录的容错结果，不反复调用模型修复。术语规则变化后重新检查；原文或译文变化会形成新的记录。
+问题文件保留历史记录，后续修正不会删除旧问题。写入使用文件锁及原子替换，多任务不会互相覆盖；
+问题记录无法保存时任务仍失败，避免未记录问题却静默发布。升级前因 `GlossaryComplianceError`
+达到任务重试上限的任务也可以按新规则继续。
 
 本次升级将提示词版本从 3 提升到 4，因此旧版本任务在下次扫描时会重新翻译。
 升级后的等级及允许译文调整走上述复验流程，不会因此整段视频重新翻译。
@@ -246,7 +265,7 @@ API 请求同样固定使用 `deepseek-flash`。
 ### 自动测试
 
 默认测试全部使用临时目录、假客户端或 `httpx` 模拟传输，不访问 DeepSeek、不产生费用，
-也不需要 GPU、SMB 挂载或提取端的 Whisper 环境，不会修改真实任务、视频或 SRT：
+也不需要 GPU、SMB 挂载或提取端的 Qwen3-ASR 环境，不会修改真实任务、视频或 SRT：
 
 ```bash
 cd /home/simon/ai/subtitle-translator/subtitle-translator
@@ -366,13 +385,13 @@ subtitle-translator preview /path/to/jobs/ab/job_id --output-dir /tmp/subtitle-p
 导出采用独立的排版指纹，记录于状态 `presentation_fingerprint` 及
 `export.layout_fingerprint`；`export.cue_count` 记录显示块数。
 旧状态缺少这些可选字段时触发重新导出。只改排版或诊断阈值不会使翻译缓存失效，
-已有译文符合当前术语规则时无需调用模型。仍会拒绝覆盖用户改动或来源不明的 SRT。
+已有译文符合当前术语规则或对应问题已记录时无需调用模型。仍会拒绝覆盖用户改动或来源不明的 SRT。
 
 ## 与抓取端的时间戳升级
 
 抓取端改为词级时间戳，按停顿、标点、时长和字符数组句；缺失的单词结束时间采用有上限的
 短时兜底，并受下一词开始时间和音频块边界限制，不再拖到整块音频末尾。
-抓取端同时增加低音量静音门控、Whisper 无语音判断和重复识别检查。
+提取端使用 Silero VAD 在 45–75 秒内寻找人声间隙，使用 Qwen3-ASR 和 Qwen3-ForcedAligner 识别并对齐原文，同时检查低音量和重复识别。
 纯音乐或实际重复讲话仍需要人工核对，不能仅凭文字自动判断。
 
 双方保持 `subtitle-document/v1` 字段和共享路径不变。新抓取配置指纹包含断句规则版本和参数：

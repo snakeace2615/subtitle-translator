@@ -22,6 +22,7 @@ from subtitle_translator.llm_client import (
 )
 from subtitle_translator.models import SubtitleDocument, TranslatedItem, TranslationRequest
 from subtitle_translator.presentation import LayoutOptions, QualityReport, build_presentation
+from subtitle_translator.review import TranslationReviewStore
 from subtitle_translator.service import (
     TranslationClient,
     TranslationInputError,
@@ -249,6 +250,11 @@ class BatchTranslator:
                 and previous is not None
                 and previous.status == "failed"
                 and previous.attempt >= self.settings.max_attempts
+                and not (
+                    previous.error is not None
+                    and previous.error.stage == "translation"
+                    and previous.error.message.startswith("GlossaryComplianceError:")
+                )
             )
             if not attempts_exhausted:
                 return candidate
@@ -292,6 +298,9 @@ class BatchTranslator:
             raise JobError("input", f"Invalid extraction state: {short_error(exc)}") from exc
         if extraction.job_id != job_id:
             raise JobError("input", "Extraction state job ID does not match directory")
+        if extraction.status == "no_speech":
+            LOGGER.info("Skipped media with no detected speech: %s", job_id)
+            return None
         if extraction.status != "complete":
             LOGGER.info("Skipped extraction that is not complete: %s", job_id)
             return None
@@ -424,6 +433,11 @@ class BatchTranslator:
                 and previous is not None
                 and previous.status == "failed"
                 and previous.attempt >= self.settings.max_attempts
+                and not (
+                    previous.error is not None
+                    and previous.error.stage == "translation"
+                    and previous.error.message.startswith("GlossaryComplianceError:")
+                )
             ):
                 LOGGER.error("Maximum attempts reached for translation: %s", candidate.job_id)
                 return "failed"
@@ -452,9 +466,7 @@ class BatchTranslator:
 
             try:
                 needs_repair = cached_document is not None and bool(
-                    noncompliant_indexes(
-                        candidate.source_document.segments, cached_document.segments, self.glossary
-                    )
+                    self._unreviewed_glossary_indexes(candidate, cached_document)
                 )
                 translated_document = (
                     self._translate(candidate, lock, cached_document)
@@ -655,9 +667,7 @@ class BatchTranslator:
         ):
             return False
         document = self._read_reusable_output(candidate, state)
-        if document is None or noncompliant_indexes(
-            candidate.source_document.segments, document.segments, self.glossary
-        ):
+        if document is None or self._unreviewed_glossary_indexes(candidate, document):
             return False
         if not self.settings.export_srt:
             return True
@@ -688,6 +698,31 @@ class BatchTranslator:
         except (OSError, ValueError):
             return False
         return True
+
+    def _unreviewed_glossary_indexes(
+        self, candidate: Candidate, document: SubtitleDocument
+    ) -> list[int]:
+        indexes = noncompliant_indexes(
+            candidate.source_document.segments, document.segments, self.glossary
+        )
+        if not indexes:
+            return []
+        reviews = TranslationReviewStore(self.settings.data_dir, self.settings.llm_model)
+        request = TranslationRequest(
+            document=candidate.source_document,
+            target_language=self.settings.target_language,
+            glossary=self.glossary,
+        )
+        return [
+            index
+            for index in indexes
+            if not reviews.contains(
+                request,
+                candidate.source_document.segments[index],
+                document.segments[index],
+                self.glossary,
+            )
+        ]
 
     def _quality_path(self, candidate: Candidate) -> Path:
         return candidate.job_dir / f"translate.{self.settings.target_language}.quality.json"

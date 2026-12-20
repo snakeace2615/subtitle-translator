@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -10,7 +11,7 @@ from subtitle_translator.models import (
     TranslatedItem,
     TranslationRequest,
 )
-from subtitle_translator.service import GlossaryComplianceError, translate_document
+from subtitle_translator.service import translate_document
 
 
 class FakeClient:
@@ -110,19 +111,69 @@ def test_only_matched_terms_are_sent_and_failed_segment_is_repaired_once() -> No
     assert len(client.repair_calls) == 1
 
 
-def test_glossary_failure_after_repair_rejects_translation() -> None:
+def test_glossary_failure_is_recorded_and_translation_continues(tmp_path) -> None:
     client = RepairingClient(repair_succeeds=False)
+    settings = Settings(_env_file=None, batch_size=20, data_dir=tmp_path)
+    request = glossary_request()
+    result = asyncio.run(translate_document(request, settings, client))
+    assert len(client.repair_calls) == 1
+    assert result.segments[0].text == "仍然错误"
+    assert result.segments[1].text == "错误术语"
+    path = tmp_path / "translation-review.json"
+    review = json.loads(path.read_text())
+    assert len(review["issues"]) == 1
+    issue = review["issues"][0]
+    assert issue["media_file"] == "demo.mp4"
+    assert (issue["segment_id"], issue["start"], issue["end"]) == (0, 0, 1)
+    assert issue["source_text"] == "Weathering effects"
+    assert issue["initial_translation"] == "错误术语"
+    assert issue["translated_text"] == "仍然错误"
+    assert issue["missing_terms"][0]["target"] == "旧化"
+    # Resume must preserve manually supplied improvement notes and not repair again.
+    issue["suggested_translation"] = "旧化效果"
+    issue["notes"] = "人工复核"
+    path.write_text(json.dumps(review))
+    saved = [TranslatedItem(id=s.id, text=s.text) for s in result.segments]
+    resumed = asyncio.run(translate_document(request, settings, client, initial_translations=saved))
+    assert resumed == result and len(client.repair_calls) == 1
+    assert json.loads(path.read_text()) == review
+    # Changed acceptance rules need another review, even with saved text.
+    request.glossary.terms[0].accepted_targets = ["做旧"]
+    asyncio.run(translate_document(request, settings, client, initial_translations=saved))
+    assert len(client.repair_calls) == 2
+    assert len(json.loads(path.read_text())["issues"]) == 2
 
-    with pytest.raises(GlossaryComplianceError, match="after one repair"):
+
+def test_invalid_repair_ids_are_still_rejected_without_review_entry(tmp_path):
+    class Client(RepairingClient):
+        async def repair_batch(self, *args, **kwargs):
+            return [TranslatedItem(id=999, text="任意内容")]
+
+    with pytest.raises(ValueError, match="changed batch IDs"):
+        asyncio.run(
+            translate_document(
+                glossary_request(), Settings(_env_file=None, data_dir=tmp_path), Client()
+            )
+        )
+    assert not (tmp_path / "translation-review.json").exists()
+
+
+def test_review_write_failure_does_not_silently_accept_problem(tmp_path, monkeypatch):
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("subtitle_translator.review.atomic_write_model", fail)
+    snapshots = []
+    with pytest.raises(OSError, match="disk full"):
         asyncio.run(
             translate_document(
                 glossary_request(),
-                Settings(_env_file=None, batch_size=20),
-                client,
+                Settings(_env_file=None, data_dir=tmp_path),
+                RepairingClient(False),
+                batch_completed=snapshots.append,
             )
         )
-
-    assert len(client.repair_calls) == 1
+    assert snapshots == []
 
 
 @pytest.mark.parametrize("resume", [False, True])

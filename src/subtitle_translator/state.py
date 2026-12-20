@@ -25,8 +25,8 @@ class ExtractionState(BaseModel):
     version: Literal[1] = 1
     job_id: str = Field(min_length=1)
     source: ExtractionSource
-    status: Literal["pending", "processing", "complete", "failed"]
-    output: str = "source.subtitle.json"
+    status: Literal["pending", "processing", "complete", "no_speech", "failed"]
+    output: str | None = "source.subtitle.json"
 
 
 class ProfileReference(BaseModel):

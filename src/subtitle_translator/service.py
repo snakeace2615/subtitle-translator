@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
@@ -12,6 +13,9 @@ from subtitle_translator.models import (
     TranslatedItem,
     TranslationRequest,
 )
+from subtitle_translator.review import TranslationReviewStore
+
+LOGGER = logging.getLogger(__name__)
 
 
 class TranslationInputError(ValueError):
@@ -50,6 +54,7 @@ async def translate_document(
     validate_translation_input(request.document)
     llm = client or DeepSeekClient(settings)
     glossary = GlossaryDocument.from_value(request.glossary)
+    reviews = TranslationReviewStore(settings.data_dir, settings.llm_model)
     source_segments = request.document.segments
     completed = list(initial_translations)
     _validate_resume_prefix(source_segments, completed, settings.batch_size)
@@ -57,7 +62,7 @@ async def translate_document(
     for offset in range(0, len(completed), settings.batch_size):
         source = source_segments[offset : offset + settings.batch_size]
         saved = completed[offset : offset + settings.batch_size]
-        repaired = await repair_noncompliant(source, saved, glossary, request, llm)
+        repaired = await repair_noncompliant(source, saved, glossary, request, llm, reviews)
         completed[offset : offset + len(saved)] = repaired
         if progress is not None:
             progress()
@@ -75,7 +80,7 @@ async def translate_document(
         )
         _validate_item_ids(batch, translated)
 
-        translated = await repair_noncompliant(batch, translated, glossary, request, llm)
+        translated = await repair_noncompliant(batch, translated, glossary, request, llm, reviews)
 
         completed.extend(translated)
         if progress is not None:
@@ -153,9 +158,14 @@ async def repair_noncompliant(
     glossary: GlossaryDocument,
     request: TranslationRequest,
     llm: TranslationClient,
+    reviews: TranslationReviewStore,
 ) -> list[TranslatedItem]:
     result = list(translated)
-    failed_indexes = noncompliant_indexes(source, result, glossary)
+    failed_indexes = [
+        index
+        for index in noncompliant_indexes(source, result, glossary)
+        if not reviews.contains(request, source[index], result[index], glossary)
+    ]
     if not failed_indexes:
         return result
     failed_segments = [source[index] for index in failed_indexes]
@@ -185,10 +195,24 @@ async def repair_noncompliant(
     _validate_item_ids(failed_segments, repaired)
     for index, item in zip(failed_indexes, repaired):
         result[index] = item
-    remaining = noncompliant_indexes(source, result, glossary)
+    remaining = [
+        index
+        for index in failed_indexes
+        if missing_required_terms(source[index].text, result[index].text, glossary)
+    ]
+    for index in remaining:
+        reviews.record(
+            request,
+            source[index],
+            translated[index],
+            result[index],
+            glossary,
+            missing_required_terms(source[index].text, result[index].text, glossary),
+        )
     if remaining:
-        failed_ids = [source[index].id for index in remaining]
-        raise GlossaryComplianceError(
-            f"Glossary requirements still failed after one repair for segment IDs {failed_ids}"
+        LOGGER.warning(
+            "Continuing with glossary warnings for segment IDs %s; review %s",
+            [source[index].id for index in remaining],
+            reviews.path,
         )
     return result

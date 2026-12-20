@@ -917,3 +917,88 @@ def test_v41_migration_retranslates_old_model_result_then_reuses_new_result(tmp_
     assert client.calls == 2
     assert BatchTranslator(settings, client).run().skipped == 1
     assert client.calls == 2
+
+
+@pytest.mark.parametrize("interrupt_export", [False, True])
+def test_glossary_warning_publishes_and_resumes_without_repair_loop(
+    tmp_path, monkeypatch, interrupt_export
+):
+    settings, job_dir, client = policy_job(tmp_path)
+    write_policy(settings.glossary_path, "required")
+
+    async def imperfect(segments, *args, **kwargs):
+        client.repaired_ids.append([s.id for s in segments])
+        return [TranslatedItem(id=s.id, text="给轮子涂色") for s in segments]
+
+    client.repair_batch = imperfect
+    if interrupt_export:
+
+        def fail(*args):
+            raise OSError("export unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("subtitle_translator.batch.publish_srt", fail)
+            assert BatchTranslator(settings, client).run().failed == 1
+    assert BatchTranslator(settings, client).run().completed == 1
+    assert (settings.media_root / "demo.srt").exists()
+    assert client.repaired_ids == [[0]]
+    assert client.translated_ids == [[0, 1]]
+    review_path = settings.data_dir / "translation-review.json"
+    before = review_path.read_bytes()
+    assert BatchTranslator(settings, client).run().skipped == 1
+    assert review_path.read_bytes() == before
+    assert client.repaired_ids == [[0]]
+    output = json.loads((job_dir / "zh-CN.subtitle.json").read_text())
+    assert output["segments"][0]["text"] == "给轮子涂色"
+    write_policy(settings.glossary_path, "required", accepted_targets=["轮子"])
+    assert BatchTranslator(settings, client).run().skipped == 1
+    assert client.repaired_ids == [[0]]
+
+
+def test_glossary_warning_survives_interrupted_later_batch(tmp_path):
+    settings, job_dir, client = policy_job(tmp_path, batch_size=1)
+    write_policy(settings.glossary_path, "required")
+    client.fail_second = True
+
+    async def imperfect(segments, *args, **kwargs):
+        client.repaired_ids.append([s.id for s in segments])
+        return [TranslatedItem(id=s.id, text="给轮子涂色") for s in segments]
+
+    client.repair_batch = imperfect
+    assert BatchTranslator(settings, client).run().failed == 1
+    assert (
+        len(json.loads((settings.data_dir / "translation-review.json").read_text())["issues"]) == 1
+    )
+    assert json.loads((job_dir / "translate.zh-CN.progress.json").read_text())["completed_ids"] == [
+        0
+    ]
+    client.fail_second = False
+    assert BatchTranslator(settings, client).run().completed == 1
+    assert client.repaired_ids == [[0]]
+
+
+@pytest.mark.parametrize("old_output", [False, True])
+def test_no_speech_skips_translation_even_with_old_subtitles(tmp_path: Path, old_output: bool):
+    data, media = tmp_path / "data", tmp_path / "media"
+    job = create_job(data, media, "ab" + "4" * 62, "music.mp4", status="no_speech")
+    state = job / "extract.state.json"
+    payload = json.loads(state.read_text())
+    payload.update(
+        output=None,
+        duration_seconds=120,
+        speech_seconds=0,
+        speech_ratio=0,
+        speech_regions=0,
+        rechecked=True,
+    )
+    state.write_text(json.dumps(payload))
+    if not old_output:
+        (job / "source.subtitle.json").unlink()
+    client = FakeClientFactory()
+    translator = BatchTranslator(make_settings(data, media), client)
+    for result in (translator.run(), translator.run_one("music.mp4")):
+        assert result.skipped == 1
+        assert result.failed == result.completed == 0
+    assert client.calls == 0
+    assert not list(job.glob("translate.*"))
+    assert not (media / "music.srt").exists()
